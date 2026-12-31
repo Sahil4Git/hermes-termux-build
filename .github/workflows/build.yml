@@ -1,0 +1,219 @@
+name: Build Hermes Agent for Termux
+
+# Builds the unmodified, tagged NousResearch/hermes-agent source as a Termux .deb,
+# using the project's own scripts. Needs no secrets.
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build.yml']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: build
+  cancel-in-progress: true
+
+env:
+  UPSTREAM: https://github.com/NousResearch/hermes-agent.git
+  TAG: v1.1.2
+  COMMIT: d8778557d325ba4ad5c7da02ec9717c7e7b72e66
+
+jobs:
+  deb:
+    name: Termux package
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      HERMES_PAYLOAD_TAG: v1.1.2
+      HERMES_RELEASE_COMMIT: d8778557d325ba4ad5c7da02ec9717c7e7b72e66
+      OLD_DEB_URL: https://hermes-assets.nousresearch.com/releases/termux/canary/pool/canary.20261204T064749Z-v0.23.6/h/hermes-agent_0.23.6~canary.20261204T064749Z-1_aarch64.deb
+      OLD_DEB_SHA256: b1c2341c89587aca39c32e1518d79e8c7520bc6dfa09f7800202b672754fbc2b
+    steps:
+      - name: Fetch the tagged source
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/logs"
+          git clone --filter=blob:none --no-checkout "$UPSTREAM" . 2>&1 | tail -n 3
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$COMMIT"
+          git checkout --quiet --detach "$COMMIT"
+          git log -1 --format='%H %cI %s' | tee "$RUNNER_TEMP/logs/source.txt"
+
+      - name: Set up the locked build toolchain
+        uses: ./.github/actions/setup-pm
+        with:
+          toolchain: python
+          packages: pnpm
+          archive-inputs: false
+          cache: false
+          cache-python: false
+          cache-node: false
+
+      - name: Stage the pinned runtime tools
+        run: |
+          set -euo pipefail
+          {
+            bash scripts/termux/build_cpython.sh termux-build/payload
+            bash scripts/termux/build_node.sh termux-build/payload
+            python3 scripts/termux/stage_runtime_libs.py termux-build/payload
+            bash scripts/termux/build_uv.sh termux-build/payload
+            for tool in npm ffmpeg ripgrep; do
+              bash scripts/termux/termux_pkg_build.sh "$tool" "$tool" termux-build/payload
+            done
+          } 2>&1 | tee "$RUNNER_TEMP/logs/1-stage.log"
+
+      - name: Build the builder image into a job-local registry
+        run: |
+          set -euo pipefail
+          {
+            digest="$(python3 -c 'import sys; sys.path.insert(0, "."); from pm.lock import termux_docker_digest; print(termux_docker_digest())')"
+            docker run -d --name registry -p 127.0.0.1:5000:5000 registry:2
+            image="localhost:5000/hermes-termux-builder:local"
+            docker build -f scripts/termux/termux-builder.Dockerfile \
+              --build-arg "BASE=termux/termux-docker@$digest" -t "$image" scripts/termux
+            for try in 1 2 3 4 5; do docker push "$image" && break; sleep 3; done
+            docker pull "$image"
+            echo "TERMUX_BUILDER_IMAGE=$image" >> "$GITHUB_ENV"
+          } 2>&1 | tee "$RUNNER_TEMP/logs/2-image.log"
+
+      - name: Build the native wheels
+        run: |
+          set -euo pipefail
+          bash scripts/termux/termux_build.sh --repo . --tag "$TAG" \
+            --release-commit "$COMMIT" --out termux-build/payload \
+            2>&1 | tee "$RUNNER_TEMP/logs/3-wheels.log"
+
+      - name: Assemble and test the package
+        run: |
+          set -euo pipefail
+          python3 scripts/termux/build.py --repo . --tag "$TAG" \
+            --release-commit "$COMMIT" --payload termux-build/payload \
+            --out termux-build/deb 2>&1 | tee "$RUNNER_TEMP/logs/4-deb.log"
+
+      - name: Test the upgrade from 0.23.6
+        run: |
+          set -euo pipefail
+          {
+            debs=(termux-build/deb/*.deb)
+            test "${#debs[@]}" -eq 1
+            curl -fsSL --retry 5 "$OLD_DEB_URL" -o "$RUNNER_TEMP/old.deb"
+            echo "$OLD_DEB_SHA256  $RUNNER_TEMP/old.deb" | sha256sum -c -
+            chmod 0644 "$RUNNER_TEMP/old.deb" "${debs[0]}"
+            digest="$(python3 -c 'import sys; sys.path.insert(0, "."); from pm.lock import termux_docker_digest; print(termux_docker_digest())')"
+            docker run --rm --platform linux/arm64 --user 1000:1000 --network none \
+              -v "$RUNNER_TEMP/old.deb:/tmp/old.deb:ro" \
+              -v "$PWD/${debs[0]}:/tmp/pkg.deb:ro" \
+              -v "$PWD/scripts/termux/check_deb.sh:/tmp/check.sh:ro" \
+              -v "$PWD/scripts/termux/validate_installed.py:/tmp/validate_installed.py:ro" \
+              "termux/termux-docker@$digest" bash -c '
+                set -euo pipefail
+                export PREFIX=/data/data/com.termux/files/usr
+                dpkg --force-not-root --force-script-chrootless --install /tmp/old.deb
+                dpkg-query -W hermes-agent
+                source /tmp/check.sh
+                dpkg-query -W hermes-agent
+                hermes --version
+                echo UPGRADE_OK'
+            dpkg-deb --field "${debs[0]}" Package Version Architecture Installed-Size
+            (cd termux-build/deb && sha256sum ./*.deb | tee SHA256SUMS)
+          } 2>&1 | tee "$RUNNER_TEMP/logs/5-upgrade.log"
+
+      - name: Keep the package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: deb
+          path: |
+            termux-build/deb/*.deb
+            termux-build/deb/SHA256SUMS
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: logs-deb
+          path: ${{ runner.temp }}/logs
+          retention-days: 7
+
+  webapp:
+    name: Browser app files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch the tagged source
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none --no-checkout "$UPSTREAM" . 2>&1 | tail -n 3
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$COMMIT"
+          git checkout --quiet --detach "$COMMIT"
+      - uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          archive-inputs: false
+          cache: false
+          cache-python: false
+          cache-node: false
+      - name: Build
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out" "$RUNNER_TEMP/logs"
+          node apps/desktop/scripts/build-webapp.mjs 2>&1 | tee "$RUNNER_TEMP/logs/webapp.log"
+          tar -C apps/desktop -czf "$RUNNER_TEMP/out/dist-webapp.tar.gz" dist-webapp
+      - name: Keep the files
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: webapp
+          path: ${{ runner.temp }}/out/dist-webapp.tar.gz
+          compression-level: 0
+          retention-days: 7
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: logs-webapp
+          path: ${{ runner.temp }}/logs
+          retention-days: 7
+
+  # The only job that can write, and it runs none of the fetched source.
+  publish:
+    name: Publish result and logs
+    needs: [deb, webapp]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DEB: ${{ needs.deb.result }}
+      WEBAPP: ${{ needs.webapp.result }}
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          mkdir in out
+          gh run download "$GITHUB_RUN_ID" --dir in || echo "no artifacts"
+          find in -type f | sort
+          if [ "$DEB" = success ]; then cp in/deb/*.deb in/deb/SHA256SUMS out/; fi
+          if [ "$WEBAPP" = success ]; then cp in/webapp/dist-webapp.tar.gz out/; fi
+          mkdir -p logs; cp -r in/logs-* logs/ 2>/dev/null || true
+          tar -czf out/logs.tar.gz logs
+          (cd out && find . -type f ! -name ALL-SHA256SUMS -exec sha256sum {} + > ../ALL && mv ../ALL ALL-SHA256SUMS)
+          gh release create "build-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" --prerelease --target "$GITHUB_SHA" \
+            --title "Hermes $TAG for Termux: package $DEB, web app $WEBAPP" \
+            --notes "Unofficial build of NousResearch/hermes-agent $TAG ($COMMIT)." out/*
