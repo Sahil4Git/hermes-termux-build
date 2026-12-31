@@ -6,7 +6,7 @@ name: Build Hermes Agent for Termux
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/build.yml']
+    paths: ['.github/workflows/build.yml', 'fix_linkage.py']
   workflow_dispatch:
 
 permissions: {}
@@ -68,17 +68,43 @@ jobs:
             done
           } 2>&1 | tee "$RUNNER_TEMP/logs/1-stage.log"
 
+      - name: Correct one check in the build script
+        # Changes only the build tool; the packaged source is archived from the tag.
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/fix_linkage.py" -o "$RUNNER_TEMP/fix_linkage.py"
+          python3 "$RUNNER_TEMP/fix_linkage.py" scripts/termux/python_linkage.py
+          git diff | tee "$RUNNER_TEMP/logs/build-script-change.diff"
+
+      - name: Restore the wheels of an earlier run
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/registry
+            termux-build/payload/wheelhouse
+            termux-build/payload/index.json
+            termux-build/payload/SHA256SUMS
+            termux-build/payload/.work/resolved.txt
+            termux-build/payload/.work/build_set.txt
+          key: wheels-${{ env.COMMIT }}-1
+
       - name: Build the builder image into a job-local registry
         run: |
           set -euo pipefail
           {
             digest="$(python3 -c 'import sys; sys.path.insert(0, "."); from pm.lock import termux_docker_digest; print(termux_docker_digest())')"
-            docker run -d --name registry -p 127.0.0.1:5000:5000 registry:2
+            mkdir -p "$RUNNER_TEMP/registry"
+            docker run -d --name registry -p 127.0.0.1:5000:5000 -v "$RUNNER_TEMP/registry:/var/lib/registry" registry:2
+            sleep 5
             image="localhost:5000/hermes-termux-builder:local"
-            docker build -f scripts/termux/termux-builder.Dockerfile \
-              --build-arg "BASE=termux/termux-docker@$digest" -t "$image" scripts/termux
-            for try in 1 2 3 4 5; do docker push "$image" && break; sleep 3; done
-            docker pull "$image"
+            if docker pull "$image"; then
+              echo "builder image restored"
+            else
+              docker build -f scripts/termux/termux-builder.Dockerfile \
+                --build-arg "BASE=termux/termux-docker@$digest" -t "$image" scripts/termux
+              for try in 1 2 3 4 5; do docker push "$image" && break; sleep 3; done
+              docker pull "$image"
+            fi
             echo "TERMUX_BUILDER_IMAGE=$image" >> "$GITHUB_ENV"
           } 2>&1 | tee "$RUNNER_TEMP/logs/2-image.log"
 
@@ -88,6 +114,22 @@ jobs:
           bash scripts/termux/termux_build.sh --repo . --tag "$TAG" \
             --release-commit "$COMMIT" --out termux-build/payload \
             2>&1 | tee "$RUNNER_TEMP/logs/3-wheels.log"
+
+      - name: Make the finished wheels readable for saving
+        run: sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/registry" termux-build/payload/wheelhouse
+
+      - name: Save the finished wheels
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/registry
+            termux-build/payload/wheelhouse
+            termux-build/payload/index.json
+            termux-build/payload/SHA256SUMS
+            termux-build/payload/.work/resolved.txt
+            termux-build/payload/.work/build_set.txt
+          key: wheels-${{ env.COMMIT }}-1
 
       - name: Assemble and test the package
         run: |
